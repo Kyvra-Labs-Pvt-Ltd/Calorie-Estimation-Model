@@ -1,9 +1,9 @@
 from fastapi import FastAPI, UploadFile, File, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from model import CalorieModel
-from logging_db import PredictionLogger
-from websocket_manager import ConnectionManager
+from .model import CalorieModel
+from .logging_db import PredictionLogger
+from .websocket_manager import ConnectionManager
 import io
 from PIL import Image
 import logging
@@ -162,11 +162,9 @@ async def get_summary_stats():
         raise HTTPException(status_code=503, detail="Logging service not available")
     
     try:
-        # Get basic stats
         week_stats = prediction_logger.get_statistics(days=7)
         month_stats = prediction_logger.get_statistics(days=30)
         
-        # Get recent predictions count
         recent_logs = prediction_logger.get_recent_predictions(limit=10, offset=0)
         
         return {

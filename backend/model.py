@@ -1,149 +1,278 @@
-# model.py
 import os
-import io
-from typing import Any, Dict, List, Optional, Union
+import torch
 from ultralytics import YOLO
-from PIL import Image
-from calorie_db import CALORIE_DB, canonicalize_class
+from typing import List, Dict, Any, Optional
+from .calorie_db import CALORIE_DB
 
-ImageLike = Union[str, bytes, io.BytesIO, Image.Image]
+def canonicalize_class(label: str) -> str:
+    """Map raw YOLO/COCO labels to our canonical database keys."""
+    label = label.lower().replace(" ", "_").replace("-", "_")
+    
+    # Mapping common misidentifications or similar looking items
+    mapping = {
+        "appam": "idli", 
+        "pancake": "dosa", 
+        "crepe": "dosa",
+        "sandwich": "sandwich",
+        "burger": "burger_beef",
+        "hot_dog": "sandwich",
+        "pizza": "pizza"
+    }
+    
+    return mapping.get(label, label)
 
 class CalorieModel:
     def __init__(
         self,
         model_path: Optional[str] = None,
-        device: str = "cpu",
         conf: float = 0.25,
         warmup: bool = True,
     ):
-        self.model_path = model_path or os.getenv("MODEL_PATH", "yolov8n.pt")
-        if not os.path.exists(self.model_path):
-            # Try to use a pre-trained YOLOv8 model that will be downloaded automatically
-            self.model_path = "weights/yolov8n.pt"
-            if not os.path.exists(self.model_path):
-                # Fall back to downloading the model automatically
-                self.model_path = "yolov8n.pt"
+        # Dynamic device selection
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.conf = conf
         
-        self.device = device
-        self.conf = max(0.0, min(1.0, float(conf)))  # Ensure conf is between 0 and 1
-
-        self.model = YOLO(self.model_path)
-        self.model.to(self.device)
-
-        self.names: Dict[int, str] = getattr(getattr(self.model, "model", None), "names", None) \
-                                     or getattr(self.model, "names", {}) or {}
-
+        # Priority order for model weights
+        paths = [
+            model_path,
+            'e:/Calorie-Estimation-Model/runs/train/master_food_model/weights/best.pt',
+            'backend/models/food_v1.pt',
+            'yolov8n.pt'
+        ]
+        
+        selected_path = next((p for p in paths if p and os.path.exists(p)), 'yolov8n.pt')
+        print(f"Loading model from: {selected_path} on {self.device}")
+        self.model = YOLO(selected_path)
+        self.names = self.model.names
+        
         if warmup:
-            try:
-                img = Image.new("RGB", (640, 640), color=(0, 0, 0))
-                _ = self.model.predict(img, conf=self.conf, device=self.device, verbose=False)
-            except Exception as e:
-                print(f"Warmup failed: {e}")
-                pass
+            self._warmup()
 
-    def _to_pil(self, image: ImageLike) -> Optional[Image.Image]:
-        if isinstance(image, Image.Image):
-            return image.convert("RGB")
-        if isinstance(image, bytes):
-            return Image.open(io.BytesIO(image)).convert("RGB")
-        if isinstance(image, io.BytesIO):
-            return Image.open(image).convert("RGB")
-        if isinstance(image, str) and os.path.exists(image):
-            return Image.open(image).convert("RGB")
-        return None
+    def _warmup(self):
+        """Run a dummy inference to initialize weights."""
+        dummy = torch.zeros((1, 3, 640, 640))
+        self.model.predict(dummy, device=self.device, verbose=False)
 
     def predict(
         self,
-        image: ImageLike,
-        conf: Optional[float] = None,
+        src: Any,
         classes: Optional[List[int]] = None,
+        conf: Optional[float] = None,
         iou: Optional[float] = None,
         max_det: Optional[int] = None,
     ) -> Dict[str, Any]:
-        use_conf = float(conf) if conf is not None else self.conf
-        pil = self._to_pil(image)
-        src = pil if pil is not None else image
-
-        # Validate parameters to avoid None comparison issues
-        predict_kwargs = {
-            "source": src,
-            "conf": use_conf,
-            "device": self.device,
-            "verbose": False,
-        }
+        use_conf = conf if conf is not None else 0.10
         
-        # Only add optional parameters if they are not None
-        if classes is not None:
-            predict_kwargs["classes"] = classes
-        if iou is not None:
-            predict_kwargs["iou"] = float(iou)
-        if max_det is not None:
-            predict_kwargs["max_det"] = int(max_det)
+        # --- PRE-PROCESS DEBUG IMAGE (ALWAYS) ---
+        debug_b64 = None
+        try:
+            import cv2
+            import numpy as np
+            import base64
+            
+            # Load original image
+            img_cv = cv2.imread(src) if isinstance(src, str) else np.array(src)
+            
+      
+            gray = cv2.cvtColor(img_cv, cv2.COLOR_BGR2GRAY)
+            inverted = cv2.bitwise_not(gray) 
+            clahe_debug = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8,8))
+            debug_final = clahe_debug.apply(inverted)
+            
+            # Encode for UI
+            _, buffer = cv2.imencode('.jpg', debug_final)
+            debug_b64 = base64.b64encode(buffer).decode('utf-8')
+            
+            lab = cv2.cvtColor(img_cv, cv2.COLOR_BGR2LAB)
+            l, a, b_ch = cv2.split(lab)
+            clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8,8))
+            cl = clahe.apply(l)
+            limg = cv2.merge((cl,a,b_ch))
+            enhanced_img = cv2.cvtColor(limg, cv2.COLOR_LAB2BGR)
+        except Exception as e:
+            print(f"Debug image gen failed: {e}")
 
-        results = self.model.predict(**predict_kwargs)
+        results = self.model.predict(
+            source=src,
+            conf=use_conf,
+            device=self.device,
+            iou=0.6,
+            imgsz=640,
+            verbose=False
+        )
+        
         r = results[0]
-        names = self.names or getattr(getattr(self.model, "model", None), "names", {}) or getattr(self.model, "names", {})
-
+        
         items: List[Dict[str, Any]] = []
-        if hasattr(r, "boxes") and r.boxes is not None and len(r.boxes) > 0:
+        should_deep_scan = True 
+            
+        if should_deep_scan and 'debug_final' in locals():
+            print("Triggering Circle-Seeker ROI Inference...")
+            _, thresh = cv2.threshold(debug_final, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            
+            roi_detections = []
+            img_h, img_w = img_cv.shape[:2]
+            
+            for cnt in contours:
+                area = cv2.contourArea(cnt)
+                if area < (img_h * img_w * 0.005) or area > (img_h * img_w * 0.5):
+                    continue 
+                
+                rx, ry, rw, rh = cv2.boundingRect(cnt)
+                
+                pad = 10
+                c_x1, c_y1 = max(0, rx-pad), max(0, ry-pad)
+                c_x2, c_y2 = min(img_w, rx+rw+pad), min(img_h, ry+rh+pad)
+                
+                crop_color = img_cv[c_y1:c_y2, c_x1:c_x2]
+                if crop_color.size == 0: continue
+                
+                crop_results = self.model.predict(source=crop_color, conf=0.40, imgsz=640, verbose=False)
+                for cb in crop_results[0].boxes:
+                    cx1, cy1, cx2, cy2 = cb.xyxy[0].tolist()
+                    conf_score = float(cb.conf[0])
+                    
+                    if conf_score < 0.35: continue 
+                    gx1, gy1, gx2, gy2 = cx1 + c_x1, cy1 + c_y1, cx2 + c_x1, cy2 + c_y1
+                    nx1, ny1, nx2, ny2 = gx1/img_w, gy1/img_h, gx2/img_w, gy2/img_h
+                    
+                    roi_detections.append({
+                        "box_norm": [nx1, ny1, nx2, ny2],
+                        "conf": float(cb.conf[0]),
+                        "cls": int(cb.cls[0])
+                    })
+            
+            if roi_detections:
+                print(f"Circle-Seeker found {len(roi_detections)} items!")
+                for det in roi_detections:
+                    try:
+                        box_norm = det["box_norm"]
+                        conf = det["conf"]
+                        cls_idx = det["cls"]
+                        
+                        raw_label = self.model.names[cls_idx]
+                        canon = canonicalize_class(raw_label.lower())
+                        
+                        area_ratio = (box_norm[2] - box_norm[0]) * (box_norm[3] - box_norm[1])
+                        
+                        food_data = CALORIE_DB.get(canon, {})
+                        density = food_data.get("density_g_px", 0)
+                        estimated_g = max(0, round(area_ratio * density / 10) * 10) if density > 0 else 0
+                        
+                        items.append({
+                            "label": raw_label.replace("_", " ").title(),
+                            "label_canonical": canon,
+                            "confidence": conf,
+                            "box": box_norm,
+                            "box_area": area_ratio,
+                            "calories": food_data.get("calories", 0),
+                            "protein": food_data.get("protein", 0),
+                            "fats": food_data.get("fats", 0),
+                            "portion_g": estimated_g
+                        })
+                    except Exception as e:
+                        print(f"ROI Item processing error: {e}")
+        # -------------------------------
+
+        global_items = []
+        if r and hasattr(r, "boxes"):
             for b in r.boxes:
                 try:
-                    cls_id = int(b.cls.item()) if b.cls is not None else 0
-                    conf_score = float(b.conf.item()) if b.conf is not None else 0.0
+                    cls_id = int(b.cls.item())
+                    conf_score = float(b.conf.item())
+                    if conf_score < 0.2: continue
                     
-                    # Safely handle box coordinates
-                    if b.xyxy is not None:
-                        box_tensor = b.xyxy.squeeze()
-                        if box_tensor.numel() >= 4:  # Ensure we have at least 4 coordinates
-                            xyxy = [float(v) for v in box_tensor.tolist()[:4]]
-                        else:
-                            xyxy = [0.0, 0.0, 0.0, 0.0]
+                    raw_label = self.names.get(cls_id, str(cls_id))
+                    canon = canonicalize_class(raw_label)
+                    
+                    if hasattr(b, "xyxyn"):
+                        box_tensor = b.xyxyn.squeeze()
+                        xyxy = [float(v) for v in box_tensor.tolist()[:4]]
                     else:
                         xyxy = [0.0, 0.0, 0.0, 0.0]
-                    
-                    raw_label = names.get(cls_id, str(cls_id))
-                    canon = canonicalize_class(raw_label)
-                    food_data = CALORIE_DB.get(canon)
-                    
-                    # Extract calories from food_data
-                    calories = None
-                    if food_data is not None:
-                        if isinstance(food_data, dict):
-                            calories = food_data.get("calories", 0)
-                        else:
-                            calories = food_data
-                    
-                    items.append({
-                        "label": raw_label,
+
+                    x1, y1, x2, y2 = xyxy
+                    area_ratio = abs((x2 - x1) * (y2 - y1))
+                    food_data = CALORIE_DB.get(canon, {"calories": 0, "protein": 0, "fats": 0})
+                    density = food_data.get("density_g_px", 1000)
+                    estimated_g = max(30, min(1000, round(area_ratio * density / 10) * 10))
+
+                    global_items.append({
+                        "label": raw_label.replace("_", " ").title(),
                         "label_canonical": canon,
                         "confidence": conf_score,
                         "box": xyxy,
-                        "calories": calories
+                        "box_area": area_ratio,
+                        "calories": food_data.get("calories", 0),
+                        "protein": food_data.get("protein", 0),
+                        "fats": food_data.get("fats", 0),
+                        "portion_g": estimated_g
                     })
                 except Exception as e:
-                    print(f"Error processing detection box: {e}")
-                    continue
+                    print(f"Global detection error: {e}")
 
-        # Calculate total calories, fats and protein, safely handling None values
-        total_calories = 0
-        total_fats = 0
-        total_protein = 0
-        
-        for it in items:
-            calories = it.get("calories")
-            if calories is not None and calories > 0:
-                total_calories += float(calories)
+        final_list = items 
+        for g in global_items:
+            is_duplicate = False
+            for f in final_list:
+                ix1 = max(g["box"][0], f["box"][0])
+                iy1 = max(g["box"][1], f["box"][1])
+                ix2 = min(g["box"][2], f["box"][2])
+                iy2 = min(g["box"][3], f["box"][3])
+                inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                
+                if inter > (g["box_area"] * 0.4): 
+                    is_duplicate = True
+                    if g["box_area"] > 0.20:
+                        f["label"] = g["label"]
+                        f["label_canonical"] = g["label_canonical"]
+                        f["confidence"] = g["confidence"]
+                    break
+            if not is_duplicate:
+                final_list.append(g)
+        items = final_list
+
+        items.sort(key=lambda x: x["box_area"], reverse=True)
+        final_items = []
+        for i, large_item in enumerate(items):
+            is_container = False
+            l_x1, l_y1, l_x2, l_y2 = large_item["box"]
             
-            # Get fats and protein from CALORIE_DB if available
-            canon = it.get("label_canonical")
-            if canon and canon in CALORIE_DB:
-                food_data = CALORIE_DB[canon]
-                if isinstance(food_data, dict):
-                    fats = food_data.get("fats", 0)
-                    protein = food_data.get("protein", 0)
-                    if fats is not None and fats > 0:
-                        total_fats += float(fats)
-                    if protein is not None and protein > 0:
-                        total_protein += float(protein)
+            if large_item["label_canonical"] in ["idli", "vada", "egg"] and large_item["box_area"] > 0.4:
+                has_internal = False
+                for small_item in items[i+1:]:
+                    s_x1, s_y1, s_x2, s_y2 = small_item["box"]
+                    if s_x1 >= l_x1 and s_y1 >= l_y1 and s_x2 <= l_x2 and s_y2 <= l_y2:
+                        has_internal = True
+                        break
+                if has_internal:
+                    is_container = True 
+            
+            if not is_container:
+                for small_item in items[i+1:]:
+                    s_x1, s_y1, s_x2, s_y2 = small_item["box"]
+                    if s_x1 >= l_x1 and s_y1 >= l_y1 and s_x2 <= l_x2 and s_y2 <= l_y2:
+                        if large_item["box_area"] > 0.6:
+                            is_container = True
+                            break
+            
+            if not is_container:
+                final_items.append(large_item)
+        items = final_items
+        # ------------------------------------
 
-        return {"items": items, "total_calories": total_calories, "total_fats": total_fats, "total_protein": total_protein}
+        avg_conf = sum(i["confidence"] for i in items) / len(items) if items else 0
+        total_cal = sum((i["calories"] * i["portion_g"] / 100) for i in items)
+        total_pro = sum((i["protein"] * i["portion_g"] / 100) for i in items)
+        total_fat = sum((i["fats"] * i["portion_g"] / 100) for i in items)
+
+        return {
+            "items": items,
+            "total_calories": round(total_cal, 1),
+            "total_protein": round(total_pro, 1),
+            "total_fats": round(total_fat, 1),
+            "average_confidence": avg_conf,
+            "debug_image": debug_b64,
+            "quality_warning": None if avg_conf > 0.4 else "Low confidence detection."
+        }

@@ -93,8 +93,67 @@ def main():
         st.error("Unable to connect to the API. Make sure the backend server is running on localhost:8000")
         return
     
-    # Key Metrics Row
-    st.header("📊 Key Metrics")
+    # Create Tabs
+    tab1, tab2 = st.tabs(["📈 Analytics", "📸 New Prediction"])
+    
+    with tab2:
+        st.header("📸 Upload Food Image")
+        st.write("Upload an image of your meal to get a calorie estimation.")
+        
+        uploaded_file = st.file_uploader("Choose an image...", type=["jpg", "jpeg", "png"])
+        
+        if uploaded_file is not None:
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                st.image(uploaded_file, caption="Uploaded Image", use_column_width=True)
+            
+            if st.button("🔍 Analyze Food"):
+                with st.spinner("Analyzing..."):
+                    # Prepare the file for the POST request
+                    files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
+                    
+                    try:
+                        response = requests.post(f"{API_BASE_URL}/predict", files=files, timeout=30)
+                        if response.status_code == 200:
+                            result = response.json()
+                            
+                            with col2:
+                                st.success("Analysis Complete!")
+                                st.metric("Total Calories", f"{result.get('total_calories', 0):.1f} kcal")
+                                
+                                # Show detected items
+                                items = result.get("items", [])
+                                if items:
+                                    st.write("### Detected Items:")
+                                    items_df = pd.DataFrame(items)
+                                    
+                                    # Create a nice table with all nutrients
+                                    display_df = items_df[['label', 'confidence', 'calories', 'fats', 'protein']].copy()
+                                    display_df['confidence'] = (display_df['confidence'] * 100).round(1).astype(str) + "%"
+                                    
+                                    # Rename columns for better display
+                                    display_df.columns = ["Food Item", "Confidence", "Calories (kcal)", "Fats (g)", "Protein (g)"]
+                                    st.table(display_df)
+                                    
+                                    # Summary Metric Row
+                                    m_col1, m_col2, m_col3 = st.columns(3)
+                                    m_col1.metric("Total Protein", f"{result.get('total_protein', 0):.1f}g")
+                                    m_col2.metric("Total Fats", f"{result.get('total_fats', 0):.1f}g")
+                                    m_col3.metric("Avg Confidence", f"{(sum(items_df['confidence'])/len(items_df)*100):.1f}%")
+                                else:
+                                    st.warning("No food items detected. Try another photo.")
+                                
+                                st.info("This prediction has been saved to your history.")
+                        else:
+                            st.error(f"Error from API: {response.status_code}")
+                            st.write(response.text)
+                    except Exception as e:
+                        st.error(f"Request failed: {e}")
+
+    with tab1:
+        # Key Metrics Row
+        st.header("📊 Key Metrics")
     
     stats_data = stats.get("statistics", {})
     

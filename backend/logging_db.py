@@ -109,7 +109,7 @@ class PredictionLogger:
                     fats = None
                     protein = None
                     if item.get("label_canonical"):
-                        from calorie_db import CALORIE_DB
+                        from .calorie_db import CALORIE_DB
                         food_data = CALORIE_DB.get(item["label_canonical"])
                         if isinstance(food_data, dict):
                             fats = food_data.get("fats")
